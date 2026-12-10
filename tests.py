@@ -1011,6 +1011,80 @@ async def test_all_48_features_and_adversarial() -> None:
     print(f"[PASS] Test 8: All {len(feature_phrases)} features + adversarial compiler cases verified")
 
 
+# ---------------------------------------------------------------------------
+# Test 9: Deep Fuzz / Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+async def test_deep_hardening() -> None:
+    cases = [
+        # Multi-sentence freeze in stop sentence
+        (
+            "If the amount is 50000 Taka or more, decline it as mule activity. Freeze the account and don't check any further rules.",
+            {"fact": "event.amount", "op": "gte", "value": 50000},
+            ("DECLINE", "MULE_ACTIVITY", True, True),
+        ),
+        # "%" symbol in txn.amount_pct_of_monthly_avg
+        (
+            "If the amount is 200% or more of the customer's average monthly outgoing, hold it for the analysts as a dormant reactivation, and keep checking the rest.",
+            {"fact": "txn.amount_pct_of_monthly_avg", "op": "gte", "value": 200},
+            ("HOLD", "DORMANT_REACTIVATION", False, False),
+        ),
+        # "both of these:" + "either of these:" + "one of these:" on event.type + "containing any of"
+        (
+            'If both of these: this event is one of these: transfer, MFS cash-out, and either of these: the memo containing any of these, ignoring case: "gift", "" or the account is "A-100", then decline it as a social engineering scam, and don\'t check any further rules.',
+            {
+                "all": [
+                    {"fact": "event.type", "op": "in", "value": ["TRANSFER", "MFS_CASHOUT"]},
+                    {
+                        "any": [
+                            {"fact": "event.memo", "op": "contains_any", "value": ["gift", ""]},
+                            {"fact": "event.account_id", "op": "eq", "value": "A-100"},
+                        ]
+                    },
+                ]
+            },
+            ("DECLINE", "SOCIAL_ENGINEERING_SCAM", False, True),
+        ),
+        # >32-bit integer and negative integer
+        (
+            "If the amount is 5000000000 Taka or more, and the available balance is more than -5, decline it as mule activity, and don't check any further rules.",
+            {
+                "all": [
+                    {"fact": "event.amount", "op": "gte", "value": 5000000000},
+                    {"fact": "account.balance", "op": "gt", "value": -5},
+                ]
+            },
+            ("DECLINE", "MULE_ACTIVITY", False, True),
+        ),
+        # Two-sentence rule without leading "If"
+        (
+            'The event was made in "Sylhet". Hold it for the analysts as an account takeover, and keep checking the rest.',
+            {"fact": "event.geo", "op": "eq", "value": "Sylhet"},
+            ("HOLD", "ACCOUNT_TAKEOVER", False, False),
+        ),
+        # Negated colon group: "it is not the case that all of these: ..."
+        (
+            'If it is not the case that all of these: the customer is "C-9", and the rail is INTERNAL, approve it with no fraud reason, and don\'t check any further rules.',
+            {
+                "not": {
+                    "all": [
+                        {"fact": "event.customer.id", "op": "eq", "value": "C-9"},
+                        {"fact": "event.rail", "op": "eq", "value": "INTERNAL"},
+                    ]
+                }
+            },
+            ("APPROVE", "NONE", False, True),
+        ),
+    ]
+
+    for idx, (text, exp_when, exp_out) in enumerate(cases):
+        cr = compile_rule({"id": f"HARD-{idx}", "priority": idx, "enabled": True, "text": text})
+        assert cr.when == exp_when, f"Hardening case {idx} AST mismatch:\n got: {cr.when}\n exp: {exp_when}"
+        assert (cr.decision, cr.reason, cr.freeze, cr.stop) == exp_out, f"Hardening case {idx} outcome mismatch"
+
+    print("[PASS] Test 9: Deep hardening & adversarial phrasing regression tests")
+
+
 async def main() -> None:
     await test_night_0()
     await test_compiler_and_rule_engine()
@@ -1020,6 +1094,7 @@ async def main() -> None:
     await test_ooo_gap_timeout_and_stale_seq()
     await test_idempotency_validation_isolation()
     await test_all_48_features_and_adversarial()
+    await test_deep_hardening()
     print("\nALL TESTS PASSED SUCCESSFULLY!")
 
 

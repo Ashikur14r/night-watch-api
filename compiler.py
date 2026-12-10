@@ -401,7 +401,11 @@ STOP_FALSE_RE = re.compile(
 )
 
 
-def _extract_outcome_fields(outcome_text: str, stop_val: Optional[bool]) -> Tuple[str, str, bool, bool]:
+def _extract_outcome_fields(
+    outcome_text: str,
+    stop_val: Optional[bool],
+    freeze_override: bool = False,
+) -> Tuple[str, str, bool, bool]:
     low = outcome_text.lower()
 
     # Decision
@@ -420,7 +424,7 @@ def _extract_outcome_fields(outcome_text: str, stop_val: Optional[bool]) -> Tupl
         raise CompilationError(f"Could not find reason in outcome: {outcome_text!r}")
 
     # Freeze
-    freeze = bool(re.search(r"\bfreeze\b", low)) and decision == "DECLINE"
+    freeze = (freeze_override or bool(re.search(r"\bfreeze\b", low))) and decision == "DECLINE"
 
     # Stop
     if stop_val is None:
@@ -442,18 +446,23 @@ def _split_outcome_and_condition(masked_text: str) -> Tuple[str, str, str, bool,
 
     # 1. Detect and strip trailing stop sentence or clause
     stop_val: Optional[bool] = None
+    freeze_override = False
     sentences = [s.strip() for s in re.split(r"(?<!\d)\.(?!\d)\s+", text) if s.strip()]
 
-    # Check if the last sentence is purely a stop instruction
+    # Check if the last sentence is purely a stop (and optional freeze) instruction
     if len(sentences) >= 2:
         last_s = sentences[-1]
         has_dec = bool(re.search(r"\b(approve|hold|decline)\b", last_s, re.IGNORECASE))
         if not has_dec:
             if STOP_TRUE_RE.search(last_s):
                 stop_val = True
+                if re.search(r"\bfreeze\b", last_s, re.IGNORECASE):
+                    freeze_override = True
                 sentences.pop()
             elif STOP_FALSE_RE.search(last_s):
                 stop_val = False
+                if re.search(r"\bfreeze\b", last_s, re.IGNORECASE):
+                    freeze_override = True
                 sentences.pop()
 
     # Check if we have two sentences where one is condition and one is outcome
@@ -463,27 +472,19 @@ def _split_outcome_and_condition(masked_text: str) -> Tuple[str, str, str, bool,
     if len(sentences) >= 2:
         # Check if last sentence is the outcome (has decision + reason, no leading if/when)
         last_s = sentences[-1]
-        if re.search(r"\b(approve|hold|decline)\b", last_s, re.IGNORECASE) and any(
-            p in last_s.lower() for p, _ in REASON_PHRASES
+        if (
+            re.search(r"\b(approve|hold|decline)\b", last_s, re.IGNORECASE)
+            and any(p in last_s.lower() for p, _ in REASON_PHRASES)
+            and not re.match(r"^(?:if|when|whenever|provided\s+that|in\s+case|given\s+that)\b", last_s, re.IGNORECASE)
         ):
             first_part = ". ".join(sentences[:-1]).strip()
-            if re.match(r"^(?:if|when|whenever|provided\s+that|in\s+case|given\s+that)\b", first_part, re.IGNORECASE):
-                cond_text = re.sub(
-                    r"^(?:if|when|whenever|provided\s+that|in\s+case|given\s+that)\s+",
-                    "",
-                    first_part,
-                    flags=re.IGNORECASE,
-                ).strip()
-                outcome_text = last_s
-        # Check if first sentence is the outcome
-        if cond_text is None:
-            first_s = sentences[0]
-            if re.search(r"\b(approve|hold|decline)\b", first_s, re.IGNORECASE) and any(
-                p in first_s.lower() for p, _ in REASON_PHRASES
-            ):
-                if not re.match(r"^(?:if|when|whenever)\b", first_s, re.IGNORECASE):
-                    # First sentence may itself contain "outcome when condition"
-                    pass
+            cond_text = re.sub(
+                r"^(?:if|when|whenever|provided\s+that|in\s+case|given\s+that)\s+",
+                "",
+                first_part,
+                flags=re.IGNORECASE,
+            ).strip()
+            outcome_text = last_s
 
     joined = ". ".join(sentences).strip()
 
@@ -566,7 +567,9 @@ def _split_outcome_and_condition(masked_text: str) -> Tuple[str, str, str, bool,
                 raise CompilationError(f"Unrecognized rule structure: {joined!r}")
 
     assert cond_text is not None and outcome_text is not None
-    decision, reason, freeze, final_stop = _extract_outcome_fields(outcome_text, stop_val)
+    decision, reason, freeze, final_stop = _extract_outcome_fields(
+        outcome_text, stop_val, freeze_override=freeze_override
+    )
     return cond_text, decision, reason, freeze, final_stop
 
 
@@ -576,7 +579,7 @@ def _split_outcome_and_condition(masked_text: str) -> Tuple[str, str, str, bool,
 
 def _is_pure_value_item(tok: str) -> bool:
     """Return True if tok looks like a single value item inside an in/not_in/contains_any list."""
-    t = tok.strip()
+    t = tok.strip().rstrip(".")
     if not t:
         return False
     # Remove optional leading "the string ", "the number ", "the boolean "
@@ -623,7 +626,7 @@ def _protect_value_lists(text: str, ctx: MaskContext) -> str:
     # Non-empty list operators
     list_op_re = re.compile(
         r"\b(?:"
-        r"contains\s+any\s+of(?:\s+these(?:\s+\w+)?)?(?:\s*,\s*ignoring\s+case)?(?:\s*:\s*|\s+)|"
+        r"contain(?:s|ing)?\s+any\s+of(?:\s+these(?:\s+\w+)?)?(?:\s*,\s*ignoring\s+case)?(?:\s*:\s*|\s+)|"
         r"is\s+none\s+of(?:\s+these(?:\s+\w+)?)?(?:\s*:\s*|\s+)|"
         r"is\s+not\s+one\s+of(?:\s+these(?:\s+\w+)?)?(?:\s*:\s*|\s+)|"
         r"is\s+one\s+of(?:\s+these(?:\s+\w+)?)?(?:\s*:\s*|\s+)"
@@ -727,7 +730,7 @@ def _unmask_value_lists(text: str, ctx: MaskContext) -> str:
 
 # Regexes for group introducers
 COLON_ALL_RE = re.compile(
-    r"^(?:(?:all(?:\s+of)?|every(?:\s+one)?\s+of)\s+"
+    r"^(?:(?:all(?:\s+of)?|every(?:\s+one)?\s+of|both\s+of)\s+"
     r"(?:(?:these|the\s+following)(?:\s+(?:\d+|two|three|four|five|six|seven|eight|nine|ten))?"
     r"(?:\s+(?:things|conditions|checks|criteria))?|"
     r"(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+(?:of\s+these|things|conditions))?"
@@ -739,7 +742,7 @@ COLON_ALL_RE = re.compile(
 )
 
 COLON_ANY_RE = re.compile(
-    r"^(?:(?:any(?:\s+one)?|at\s+least\s+one|one\s+or\s+more|either\s+one|one)\s+of\s+"
+    r"^(?:(?:any(?:\s+one)?|at\s+least\s+one|one\s+or\s+more|either(?:\s+one)?|one)\s+of\s+"
     r"(?:these|the\s+following)?(?:\s+(?:\d+|two|three|four|five|six|seven|eight|nine|ten))?"
     r"(?:\s+(?:things|conditions|checks|criteria))?"
     r"(?:\s+(?:holds?|is\s+met|are\s+met|is\s+true|are\s+true|applies|apply))?"
@@ -886,7 +889,7 @@ def _split_top_level(text: str, mode: str = "auto") -> Tuple[Optional[str], List
         r",\s*(?:and|or)\b|"
         r",|"
         r"\b(?:both|either|and|or)\b|"
-        r"\b(?:all(?:\s+of)?|any(?:\s+one)?\s+of|at\s+least\s+one\s+of|one\s+or\s+more\s+of|"
+        r"\b(?:all(?:\s+of)?|both\s+of|any(?:\s+one)?\s+of|either(?:\s+one)?\s+of|at\s+least\s+one\s+of|one\s+or\s+more\s+of|"
         r"(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+(?:things|conditions))[^:,;()]*:",
         re.IGNORECASE,
     )
@@ -1421,7 +1424,7 @@ def _identify_builtin_or_event_fact(leaf_low: str, has_str_or_vlist: bool) -> Op
     """Identify one of the 8 built-in facts or 36 event fields."""
     # --- Built-in facts ---
     # 1. txn.amount_pct_of_monthly_avg
-    if re.search(r"\b(?:percent|percentage|%)\b", leaf_low) and ("monthly" in leaf_low or "average" in leaf_low):
+    if (re.search(r"\b(?:percent|percentage)\b", leaf_low) or "%" in leaf_low) and ("monthly" in leaf_low or "average" in leaf_low):
         return "txn.amount_pct_of_monthly_avg"
 
     # 2. counterparty.mins_since_beneficiary_add
@@ -1594,7 +1597,7 @@ def _identify_builtin_or_event_fact(leaf_low: str, has_str_or_vlist: bool) -> Op
         return "event.device_id"
 
     # Geo / location
-    if re.search(r"\b(?:city|district|location|where\s+this\s+event\s+was\s+made|geo)\b", leaf_low):
+    if re.search(r"\b(?:city|district|location|where\s+this\s+event\s+was\s+made|made\s+(?:in|from|at)|geo)\b", leaf_low):
         return "event.geo"
 
     # Amount
@@ -1602,16 +1605,27 @@ def _identify_builtin_or_event_fact(leaf_low: str, has_str_or_vlist: bool) -> Op
         return "event.amount"
 
     # Account ID / Customer ID
-    if "account_id" in leaf_low or "account id" in leaf_low or "customer's own account" in leaf_low or "source account" in leaf_low:
+    if (
+        "account_id" in leaf_low
+        or "account id" in leaf_low
+        or "customer's own account" in leaf_low
+        or "source account" in leaf_low
+        or re.search(r"\b(?:the|this|customer's)\s+account\b", leaf_low)
+    ):
         return "event.account_id"
-    if "customer_id" in leaf_low or "customer id" in leaf_low or re.search(r"\bthe\s+customer\s+is\s+__str_\d+__\b", leaf_low):
+    if (
+        "customer_id" in leaf_low
+        or "customer id" in leaf_low
+        or (has_str_or_vlist and re.search(r"\b(?:the|this)\s+customer\s+(?:is|equals|does\s+not\s+equal)\b", leaf_low))
+    ):
         return "event.customer.id"
 
     # Event type
     if "event type" in leaf_low or "event_type" in leaf_low or "kind of event" in leaf_low or "type of event" in leaf_low:
         return "event.type"
     if re.search(
-        r"\b(?:this|the|it)\s*(?:event\s+|transaction\s+|payment\s+)?(?:is|'s|is\s+not|isn't)\s+(?:a|an|one\s+of|none\s+of|not\s+a|not\s+an|something\s+other\s+than)?\s*"
+        r"\b(?:this|the|it)\s*(?:event\s+|transaction\s+|payment\s+)?(?:is|'s|is\s+not|isn't)\s+"
+        r"(?:a|an|(?:one|none)\s+of(?:\s+these(?:\s+\w+)?)?:?|not\s+a|not\s+an|not\s+equal\s+to|something\s+other\s+than)?\s*"
         r"(?:transfer|mfs\s+cash-?out|card\s+payment|bill\s+payment|salary\s+credit|incoming\s+remittance|"
         r"login|device\s+change|sim\s+swap|password\s+reset|beneficiary\s+add|analyst\s+verdict)\b",
         leaf_low,
@@ -1626,14 +1640,17 @@ def _parse_typed_scalar(raw: str, fact: str, ctx: MaskContext) -> Any:
     """Parse a single scalar value respecting explicit type annotations and published enum values."""
     t = raw.strip().rstrip(".,;")
 
-    # Strip trailing units ("Taka", "minutes", "minutes ago", "days", "days ago", "times", "percent", "%")
-    t_clean = re.sub(
-        r"\s+(?:taka|minutes?(?:\s+ago)?|days?(?:\s+ago)?|times?|percent|%|outgoing\s+payments?|"
-        r"transfers?|card\s+payments?|bill\s+payments?|mfs\s+cash-?outs?|cash-?outs?|logins?|agents?|devices?|senders?|payers?|customers?)$",
-        "",
-        t,
-        flags=re.IGNORECASE,
-    ).strip()
+    # Strip trailing units ("Taka", "minutes", "days", ...) ONLY when parsing a numeric quantity
+    if re.match(r"^-?\d+", t):
+        t_clean = re.sub(
+            r"(?:\s*%|\s+(?:taka|minutes?(?:\s+ago)?|days?(?:\s+ago)?|times?|percent|outgoing\s+payments?|"
+            r"transfers?|card\s+payments?|bill\s+payments?|mfs\s+cash-?outs?|cash-?outs?|logins?|agents?|devices?|senders?|payers?|customers?))$",
+            "",
+            t,
+            flags=re.IGNORECASE,
+        ).strip()
+    else:
+        t_clean = t
 
     # 1. Explicit type overrides (Rule Language §1.7: "the number 1", "the string \"7000\"", "the boolean true")
     m_num = re.match(r"^(?:the\s+)?(?:number|integer)\s+(-?\d+)$", t_clean, re.IGNORECASE)
@@ -1754,7 +1771,7 @@ def _parse_leaf(leaf_masked: str, ctx: MaskContext) -> Dict[str, Any]:
 
     # 2b. contains_any
     m_ca = re.search(
-        r"\bcontains\s+any\s+of(?:\s+these(?:\s+\w+)?)?(?:\s*,\s*ignoring\s+case)?(?:\s*:\s*|\s+)(.*)$",
+        r"\bcontain(?:s|ing)?\s+any\s+of(?:\s+these(?:\s+\w+)?)?(?:\s*,\s*ignoring\s+case)?(?:\s*:\s*|\s+)(.*)$",
         comp,
         re.IGNORECASE,
     )
@@ -1815,7 +1832,7 @@ def _parse_leaf(leaf_masked: str, ctx: MaskContext) -> Dict[str, Any]:
 
     # 2h. Numeric comparisons (lte, gte, lt, gt)
     # Check "no more than" / "at most" / "X ... or less" / "less than or equal to" BEFORE "more than" / "less than"!
-    unit_opt = r"(?:\s+(?:taka|minutes?(?:\s+ago)?|days?(?:\s+ago)?|times?|percent|%))*"
+    unit_opt = r"(?:\s*%|(?:\s+(?:taka|minutes?(?:\s+ago)?|days?(?:\s+ago)?|times?|percent)))*"
 
     m_lte1 = re.search(rf"\b(?:no\s+more\s+than|at\s+most|less\s+than\s+or\s+equal\s+to)\s+(-?\d+)\b", comp_low)
     if m_lte1:
