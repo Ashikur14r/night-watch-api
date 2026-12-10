@@ -344,8 +344,54 @@ def validate_event_schema(event: Dict[str, Any]) -> Tuple[int, date, int, str]:
 
 
 # ---------------------------------------------------------------------------
-# Event Dotted-Path Extraction
+# Event Schema Sanitizer (§7.2: ignore unlisted fields) & Dotted-Path Access
 # ---------------------------------------------------------------------------
+
+_ENVELOPE_KEYS = ("session_id", "seq", "type", "ts", "received_at")
+_CUSTOMER_KEYS = ("id", "segment", "age_band", "account_age_days", "last_active_days", "avg_monthly_out", "home_geo")
+_COUNTERPARTY_KEYS = ("account_id", "bank", "name", "first_seen")
+_BENEFICIARY_KEYS = ("account_id", "bank", "name")
+_MERCHANT_KEYS = ("id", "category", "country")
+
+_TYPE_FIELDS: Dict[str, Tuple[str, ...]] = {
+    "ANALYST_VERDICT": ("ref_seq", "verdict"),
+    "BENEFICIARY_ADD": ("customer", "beneficiary"),
+    "BILL_PAY": ("customer", "account_id", "amount", "biller_category"),
+    "CARD_TXN": ("customer", "account_id", "amount", "card_id", "merchant", "entry_mode"),
+    "DEVICE_CHANGE": ("customer", "old_device_id", "new_device_id"),
+    "LOGIN": ("customer", "device_id", "geo", "success"),
+    "MFS_CASHOUT": ("customer", "account_id", "amount", "agent_id", "geo", "memo"),
+    "PASSWORD_RESET": ("customer", "device_id", "method"),
+    "REMITTANCE_IN": ("customer", "account_id", "amount", "source_country"),
+    "RULES_UPDATE": ("rules",),
+    "SALARY_CREDIT": ("customer", "account_id", "amount", "source"),
+    "SESSION_END": (),
+    "SESSION_START": ("config",),
+    "SIM_SWAP": ("customer",),
+    "TRANSFER": ("customer", "account_id", "amount", "rail", "device_id", "geo", "counterparty", "memo"),
+}
+
+
+def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy keeping only documented §7.2–7.7 fields for this event type."""
+    ev_type = event["type"]
+    clean: Dict[str, Any] = {k: event[k] for k in _ENVELOPE_KEYS if k in event}
+    for k in _TYPE_FIELDS.get(ev_type, ()):
+        if k not in event:
+            continue
+        val = event[k]
+        if k == "customer" and isinstance(val, dict):
+            clean[k] = {ck: val[ck] for ck in _CUSTOMER_KEYS if ck in val}
+        elif k == "counterparty" and isinstance(val, dict):
+            clean[k] = {ck: val[ck] for ck in _COUNTERPARTY_KEYS if ck in val}
+        elif k == "beneficiary" and isinstance(val, dict):
+            clean[k] = {ck: val[ck] for ck in _BENEFICIARY_KEYS if ck in val}
+        elif k == "merchant" and isinstance(val, dict):
+            clean[k] = {ck: val[ck] for ck in _MERCHANT_KEYS if ck in val}
+        else:
+            clean[k] = val
+    return clean
+
 
 def get_event_path(event: Dict[str, Any], dotted: str) -> Any:
     """Resolve dotted path (without leading 'event.') on event dict. Returns MISSING if absent or None."""
@@ -970,6 +1016,8 @@ class SessionState:
         if fact_name == "txn.hour":
             return dhaka_hour
         if fact_name == "txn.geo_is_home":
+            if ev_type not in ("TRANSFER", "MFS_CASHOUT"):
+                return None
             if "geo" not in event or event["geo"] is None:
                 return None
             return event["geo"] == event["customer"]["home_geo"]
@@ -1102,6 +1150,7 @@ class SessionState:
         canon: str,
     ) -> Tuple[int, Dict[str, Any]]:
         """Process a validated, in-order event and store its response under seq."""
+        event = sanitize_event(event)
         seq = event["seq"]
         ev_type = event["type"]
 

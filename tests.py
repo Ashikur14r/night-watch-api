@@ -1325,6 +1325,63 @@ async def test_conversational_phrasings() -> None:
     print(f"[PASS] Test 11: {len(conv_cases)}/11 conversational risk-officer phrasing regressions")
 
 
+# ---------------------------------------------------------------------------
+# Test 12: §7.2 Unlisted Extra Noise Fields Ignored
+# ---------------------------------------------------------------------------
+
+async def test_unlisted_noise_fields_ignored() -> None:
+    reset_sessions()
+    rules = [
+        {
+            "id": "R-NOISE",
+            "priority": 10,
+            "enabled": True,
+            "text": (
+                "If any one of these: "
+                "whether the event's location is the customer's home equals true, "
+                "the sum of amounts over earlier transfers or logins of the same customer in the 60 minutes before this event is 1 or more, "
+                "or the number of earlier logins of the same device whose success equals false in the 30 minutes before this event is 1 or more, "
+                "then hold it for the analysts as mule activity, and keep checking the rest."
+            ),
+        }
+    ]
+    async with await make_client() as client:
+        r = await client.post("/decide", json=make_start(
+            "S-NOISE", [{"account_id": "A-1", "customer_id": "C-1", "balance": 50000}], rules
+        ))
+        assert r.status_code == 200
+
+        # seq 2: LOGIN with extra unlisted noise field "amount": 99999 (MUST be ignored by f.cust_amt_60m!)
+        r = await client.post("/decide", json={
+            "session_id": "S-NOISE", "seq": 2, "type": "LOGIN",
+            "ts": "2026-12-10T22:01:00+06:00", "received_at": "2026-12-10T22:01:00+06:00",
+            "customer": make_customer("C-1", home_geo="Dhaka"),
+            "device_id": "D-1", "geo": "Dhaka", "success": False,
+            "amount": 99999, "extra_debug": "noise",
+        })
+        assert r.status_code == 200
+
+        # seq 3: BILL_PAY with extra unlisted noise fields "geo": "Dhaka" and "device_id": "D-1"
+        # Both MUST be ignored: txn.geo_is_home -> None, f.dev_fail_30m -> None, f.cust_amt_60m -> 0!
+        r3 = await client.post("/decide", json={
+            "session_id": "S-NOISE", "seq": 3, "type": "BILL_PAY",
+            "ts": "2026-12-10T22:02:00+06:00", "received_at": "2026-12-10T22:02:00+06:00",
+            "customer": make_customer("C-1", home_geo="Dhaka"),
+            "account_id": "A-1", "amount": 500, "biller_category": "ELECTRICITY",
+            "geo": "Dhaka", "device_id": "D-1",
+        })
+        assert r3.status_code == 200
+        b3 = r3.json()
+        assert b3["decision"] == "APPROVE", b3
+        assert b3["facts"] == {
+            "txn.geo_is_home": None,
+            "f.cust_amt_60m": 0,
+            "f.dev_fail_30m": None,
+        }, b3["facts"]
+
+    print("[PASS] Test 12: §7.2 unlisted noise fields safely ignored in facts & features")
+
+
 async def main() -> None:
     await test_night_0()
     await test_compiler_and_rule_engine()
@@ -1337,6 +1394,7 @@ async def main() -> None:
     await test_deep_hardening()
     await test_extreme_stress_and_edge_cases()
     await test_conversational_phrasings()
+    await test_unlisted_noise_fields_ignored()
     print("\nALL TESTS PASSED SUCCESSFULLY!")
 
 
