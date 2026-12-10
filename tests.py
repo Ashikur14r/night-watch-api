@@ -1267,6 +1267,64 @@ async def test_extreme_stress_and_edge_cases() -> None:
     print("[PASS] Test 10: Extreme stress (nested ASTs, NaN JSON, Dhaka midnight, [t-W,t], multi-gap OOO, 10x15 isolation)")
 
 
+# ---------------------------------------------------------------------------
+# Test 11: Conversational Risk-Officer Natural Phrasing Regressions
+# ---------------------------------------------------------------------------
+
+async def test_conversational_phrasings() -> None:
+    conv_cases = [
+        (
+            "If the customer changed their device 30 minutes ago or less, and the transfer is to a new payee, hold it for the analysts as an account takeover, and keep checking the rest.",
+            {"all": [{"fact": "f.mins_since_device_change", "op": "lte", "value": 30}, {"fact": "counterparty.is_new", "op": "eq", "value": True}]},
+        ),
+        (
+            'If the customer reset their password 20 minutes ago or less, and the latest password reset used "CALL_CENTER", decline it as an account takeover, freeze the account, and don\'t check any further rules.',
+            {"all": [{"fact": "f.mins_since_reset", "op": "lte", "value": 20}, {"fact": "f.last_reset_method", "op": "eq", "value": "CALL_CENTER"}]},
+        ),
+        (
+            "If the card was used 3 or more times for 100 Taka or less in the 10 minutes before this event, decline it as card testing, and don't check any further rules.",
+            {"fact": "f.small_card_10m", "op": "gte", "value": 3},
+        ),
+        (
+            "If 3 or more different accounts have transferred to this payee in the 30 minutes before this event, including this transfer, hold it for the analysts as mule activity, and keep checking the rest.",
+            {"fact": "f.cp_senders_30m", "op": "gte", "value": 3},
+        ),
+        (
+            "If the customer was last active 90 days ago or more, and the amount is 50 percent or more of their average monthly outgoing, hold it for the analysts as a dormant reactivation, and keep checking the rest.",
+            {"all": [{"fact": "event.customer.last_active_days", "op": "gte", "value": 90}, {"fact": "txn.amount_pct_of_monthly_avg", "op": "gte", "value": 50}]},
+        ),
+        (
+            "If the account has sent 50000 Taka or more to new payees in the 90 minutes before this event, hold it for the analysts as a social engineering scam, and keep checking the rest.",
+            {"fact": "f.out_new_sum_90m", "op": "gte", "value": 50000},
+        ),
+        (
+            "If the transfer is away from the customer's home city, and the hour in Dhaka is 22 or more, hold it as an account takeover, and keep checking the rest.",
+            {"all": [{"fact": "txn.geo_is_home", "op": "eq", "value": False}, {"fact": "txn.hour", "op": "gte", "value": 22}]},
+        ),
+        (
+            "If the customer used 2 or more different devices to log in in the 60 minutes before this event, hold it for the analysts as an account takeover, and keep checking the rest.",
+            {"fact": "f.devices_60m", "op": "gte", "value": 2},
+        ),
+        (
+            "If the same device was used by 2 or more different customers to log in or transfer in the 60 minutes before this event, decline it as mule activity, and don't check any further rules.",
+            {"fact": "f.dev_people_60m", "op": "gte", "value": 2},
+        ),
+        (
+            "If the customer cashed out through 3 or more different MFS agents in the 90 minutes before this event, including this cash-out, hold it for the analysts as mule activity, and keep checking the rest.",
+            {"fact": "f.agents_90m", "op": "gte", "value": 3},
+        ),
+        (
+            "If the customer's account has sent 50000 Taka or more in outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 60 minutes before this event, hold it for the analysts as a dormant reactivation, and keep checking the rest.",
+            {"fact": "f.out_sum_60m", "op": "gte", "value": 50000},
+        ),
+    ]
+    for idx, (txt, exp_when) in enumerate(conv_cases):
+        cr = compile_rule({"id": f"CONV-{idx}", "priority": 1, "enabled": True, "text": txt})
+        assert cr.when == exp_when, f"Conversational case {idx}: got {cr.when} != {exp_when}"
+
+    print(f"[PASS] Test 11: {len(conv_cases)}/11 conversational risk-officer phrasing regressions")
+
+
 async def main() -> None:
     await test_night_0()
     await test_compiler_and_rule_engine()
@@ -1278,6 +1336,7 @@ async def main() -> None:
     await test_all_48_features_and_adversarial()
     await test_deep_hardening()
     await test_extreme_stress_and_edge_cases()
+    await test_conversational_phrasings()
     print("\nALL TESTS PASSED SUCCESSFULLY!")
 
 

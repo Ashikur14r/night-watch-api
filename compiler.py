@@ -786,6 +786,7 @@ PROTECTED_CONN_RE = re.compile(
     r"missing\s+or\s+null|null\s+or\s+missing|"
     r"transfers?\s+or\s+mfs\s+cash-?outs?|mfs\s+cash-?outs?\s+or\s+transfers?|"
     r"transfers?\s+or\s+logins?|logins?\s+or\s+transfers?|"
+    r"log\s+in\s+or\s+transfers?|transfers?\s+or\s+log\s+in|"
     r"city\s+or\s+district|cities\s+or\s+districts|"
     r"one\s+or\s+more|and\s+above|and\s+older|"
     r"greater\s+than\s+or\s+equal\s+to|less\s+than\s+or\s+equal\s+to|"
@@ -1280,8 +1281,8 @@ def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
             return ("f.last_out_memo", [])
         if "transfer" in full_low:
             return ("f.last_memo", [])
-    if ("reset method" in full_low or ("method" in full_low and "password reset" in full_low)) and (
-        "latest" in full_low or "last" in full_low or "earlier" in full_low or "previous" in full_low
+    if ("reset method" in full_low or "password reset" in full_low) and (
+        "latest" in full_low or "last" in full_low or "earlier" in full_low or "previous" in full_low or "most recent" in full_low
     ):
         return ("f.last_reset_method", [])
     if ("new device" in full_low or "device after" in full_low) and (
@@ -1334,8 +1335,14 @@ def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
                 return ("f.tr_max_60m" if w == 60 else "__unknown__", [])
             return ("__unknown__", [])
 
-        # 3c. Sum features ("sum of ...", "total amount ...", "total ... spent/sent")
-        if re.search(r"\b(?:sum|total(?:\s+amount|\s+value|\s+of|\s+outgoing)?)\b", full_low):
+        # 3c. Sum features ("sum of ...", "total amount ...", or "<N> Taka ..." without count/filter cues)
+        is_taka_sum = (
+            bool(re.search(r"\b\d+\s+taka\b", full_low))
+            and not re.search(r"\b(?:number\s+of|times?|count)\b", full_low)
+            and not ("card" in full_low and re.search(r"\b(?:at\s+most\s+100|100(?:\s+taka)?\s+or\s+less|no\s+more\s+than\s+100)\b", full_low))
+            and not ("device" in full_low and "10000" in full_low)
+        )
+        if re.search(r"\b(?:sum|total(?:\s+amount|\s+value|\s+of|\s+outgoing)?)\b", full_low) or is_taka_sum:
             # New-payee transfers sum (f.out_new_sum_90m)
             if (
                 "never paid" in full_low
@@ -1385,7 +1392,7 @@ def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
             strip_pats = [
                 r"\(\s*(?:(?:the\s+|event\.)?amount\s+is\s+)?(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)(?:\s+taka)?\s*\)",
                 r"\b(?:whose|where)\s+(?:the\s+|event\.)?amount\s+is\s+(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)\b",
-                r"\bof\s+(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)(?:\s+taka)?\b",
+                r"\b(?:of|for)\s+(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)(?:\s+taka)?\b",
                 r"\bwith\s+(?:an?\s+)?amount\s+(?:of\s+)?(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)\b",
             ]
             return ("f.dev_big_60m" if w == 60 else "__unknown__", strip_pats)
@@ -1406,7 +1413,7 @@ def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
                 strip_pats = [
                     r"\(\s*(?:(?:the\s+|event\.)?amount\s+is\s+)?(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less)(?:\s+taka)?\s*\)",
                     r"\b(?:whose|where)\s+(?:the\s+|event\.)?amount\s+is\s+(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less)\b",
-                    r"\bof\s+(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less)(?:\s+taka)?\b",
+                    r"\b(?:of|for)\s+(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less)(?:\s+taka)?\b",
                     r"\bwith\s+(?:an?\s+)?amount\s+(?:of\s+)?(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less)\b",
                 ]
                 return ("f.small_card_10m" if w == 10 else "__unknown__", strip_pats)
