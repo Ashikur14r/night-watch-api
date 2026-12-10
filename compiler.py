@@ -894,11 +894,15 @@ def _split_top_level(text: str, mode: str = "auto") -> Tuple[Optional[str], List
         re.IGNORECASE,
     )
 
+    # Unified stack of open inner groups: each entry is [kind, seen_final_op]
+    # kind in ("both", "either", "colon_all", "colon_any")
     pdepth = 0
-    # Each entry in bin_stack is [kind ('both'|'either'), seen_middle_op (bool)]
-    bin_stack: List[List[Any]] = []
-    in_nested_colon = False
+    group_stack: List[List[Any]] = []
     splits: List[Tuple[int, int, str]] = []  # (start, end, kind: 'and'|'or'|'comma')
+
+    colon_any_start_re = re.compile(
+        r"^(?:any|either|at\s+least\s+one|one\s+or\s+more|one\s+of)\b", re.IGNORECASE
+    )
 
     for m in marker_re.finditer(t):
         s, e = m.start(), m.end()
@@ -916,78 +920,78 @@ def _split_top_level(text: str, mode: str = "auto") -> Tuple[Optional[str], List
         if pdepth > 0:
             continue
 
-        # Nested colon group introducer (only if not at position 0)
+        # Colon group introducer (push at s==0 too in auto mode so 'all of these: A, B, and C and D' stays grouped!)
         if tok.endswith(":"):
-            if s > 0:
-                in_nested_colon = True
+            if s > 0 or mode == "auto":
+                ckind = "colon_any" if colon_any_start_re.match(low) else "colon_all"
+                group_stack.append([ckind, False])
             continue
 
         if low == "both":
-            # Check not "both of those" (already in protected, extra guard)
             if not re.match(r"\s+(?:of|ends|sides)\b", t[e:], re.IGNORECASE):
-                bin_stack.append(["both", False])
+                group_stack.append(["both", False])
             continue
 
         if low == "either":
-            bin_stack.append(["either", False])
+            if not re.match(r"\s+(?:of|way|one\s+of)\b", t[e:], re.IGNORECASE):
+                group_stack.append(["either", False])
             continue
 
-        if in_nested_colon:
-            # Stay inside nested colon group unless we hit top-level comma+and/or closing it?
-            # Actually, nested colon groups usually sit at the end of a parent group.
-            continue
+        # Classify connector token
+        is_comma_and = bool(re.match(r"^,\s*and$", low))
+        is_comma_or = bool(re.match(r"^,\s*or$", low))
+        is_bare_comma = low == ","
+        is_bare_and = low == "and"
+        is_bare_or = low == "or"
+        is_and = is_comma_and or is_bare_and
+        is_or = is_comma_or or is_bare_or
 
-        # Comma + and / Comma + or
-        if low.startswith(","):
-            is_comma_and = bool(re.match(r"^,\s*and$", low))
-            is_comma_or = bool(re.match(r"^,\s*or$", low))
-            is_bare_comma = low == ","
-
-            if bin_stack:
-                top_kind, top_seen = bin_stack[-1]
-                # If a binary group ALREADY saw its middle op, a comma+opposite-op closes it!
-                if top_seen and (
-                    (top_kind == "either" and (is_comma_and or (is_bare_comma and mode == "colon_all")))
-                    or (top_kind == "both" and (is_comma_or or (is_bare_comma and mode == "colon_any")))
-                ):
-                    bin_stack.pop()
-                    if not bin_stack:
-                        kind = "and" if is_comma_and else ("or" if is_comma_or else "comma")
-                        splits.append((s, e, kind))
-                    continue
-                # If binary group hasn't seen its middle op yet, `, and` for `both` or `, or` for `either` is its middle op
-                if not top_seen and ((top_kind == "both" and is_comma_and) or (top_kind == "either" and is_comma_or)):
-                    bin_stack[-1][1] = True
-                    continue
-                continue
-
-            if is_comma_and:
-                splits.append((s, e, "and"))
-            elif is_comma_or:
-                splits.append((s, e, "or"))
-            elif is_bare_comma:
-                if mode in ("colon_all", "colon_any"):
-                    splits.append((s, e, "comma"))
+        # Unwind any completed inner groups whose final op was already seen
+        while group_stack:
+            top_kind, top_seen = group_stack[-1]
+            if top_kind in ("both", "either"):
+                if not top_seen:
+                    # Does this token satisfy the binary group's middle op?
+                    if (top_kind == "both" and is_and) or (top_kind == "either" and is_or):
+                        group_stack[-1][1] = True
+                        break
+                    # Bare comma or opposite op inside first branch: stay inside
+                    break
                 else:
-                    # In auto mode, a bare comma only splits if followed by another clause in a 3+ list (e.g. "A, B, and C")
-                    splits.append((s, e, "comma"))
+                    # Binary group already has both branches; ANY connector (or parent list comma) closes it!
+                    if is_and or is_or or (is_bare_comma and mode in ("colon_all", "colon_any")):
+                        group_stack.pop()
+                        continue
+                    break
+            else:
+                # Nested colon_all / colon_any
+                if not top_seen:
+                    # Bare comma stays inside the colon list
+                    if is_bare_comma:
+                        break
+                    # Matching conjunction marks the last item of the colon list
+                    if (top_kind == "colon_all" and is_and) or (top_kind == "colon_any" and is_or):
+                        group_stack[-1][1] = True
+                        break
+                    # Opposite conjunction before seeing final conj: stay inside
+                    break
+                else:
+                    # Nested colon group already saw its final conjunction; next connector closes it!
+                    if is_and or is_or or (is_bare_comma and mode in ("colon_all", "colon_any")):
+                        group_stack.pop()
+                        continue
+                    break
+
+        if group_stack:
             continue
 
-        # Bare 'and' / 'or'
-        if low in ("and", "or"):
-            if bin_stack:
-                top_kind, top_seen = bin_stack[-1]
-                if not top_seen and ((top_kind == "both" and low == "and") or (top_kind == "either" and low == "or")):
-                    bin_stack[-1][1] = True
-                    continue
-                if top_seen and ((top_kind == "either" and low == "and") or (top_kind == "both" and low == "or")):
-                    bin_stack.pop()
-                    if not bin_stack:
-                        splits.append((s, e, low))
-                    continue
-                # Inside binary group: ignore
-                continue
-            splits.append((s, e, low))
+        # Top-level connector!
+        if is_and:
+            splits.append((s, e, "and"))
+        elif is_or:
+            splits.append((s, e, "or"))
+        elif is_bare_comma:
+            splits.append((s, e, "comma"))
 
     if not splits:
         return None, [t]
@@ -1210,9 +1214,11 @@ def _detect_include_current(low: str) -> bool:
         return False
     return bool(
         re.search(
-            r"\b(?:current\s+event\s+also\s+counts|also\s+counts\s+this|including\s+this|"
-            r"including\s+the\s+current|counting\s+this|with\s+this\s+one|plus\s+this|"
-            r"along\s+with\s+this|this\s+event\s+also\s+counts|this\s+one\s+included)\b",
+            r"\b(?:current\s+event\s+also\s+counts|current\s+one\s+counts|also\s+counts\s+this|"
+            r"including\s+this|including\s+the\s+current|including\s+itself|inclusive\s+of\s+this|"
+            r"counting\s+this|counting\s+the\s+current|with\s+this\s+(?:one|event|transfer|payment|transaction|cash-?out)|"
+            r"with\s+the\s+current\s+(?:event|one|transfer|payment)|plus\s+this|together\s+with\s+this|"
+            r"along\s+with\s+this|this\s+(?:event|one)\s+also\s+counts|this\s+(?:one|event|transfer|payment)\s+(?:is\s+)?included)\b",
             low,
         )
     )
@@ -1228,6 +1234,7 @@ def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
         re.search(
             r"\b(?:minutes?\s+(?:since|ago|that\s+had\s+passed|passed|elapsed|from\s+the\s+latest)|"
             r"minutes?\b[^,]*\bsince\b|"
+            r"minutes?\b(?:\s+(?:or\s+(?:less|more|fewer)|ago))?\s+before\s+this\b|"
             r"time\s+since\b|"
             r"whole\s+minutes?.*from\s+the\s+latest|was\s+swapped\s+\d+|was\s+reset\s+\d+|"
             r"was\s+changed\s+\d+|swapped\s+.*\bminutes?\b|reset\s+.*\bminutes?\b|"
@@ -1237,7 +1244,7 @@ def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
         )
     )
     if has_mins_since and not _extract_window_minutes(full_low):
-        if "beneficiar" in full_low or ("added" in full_low and "payee" in full_low):
+        if "beneficiar" in full_low or (("added" in full_low or "saved" in full_low) and "payee" in full_low):
             return ("counterparty.mins_since_beneficiary_add", [])
         if "sim swap" in full_low or "sim was swapped" in full_low or "sim card was replaced" in full_low:
             return ("f.mins_since_sim_swap", [])
@@ -1245,11 +1252,11 @@ def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
             return ("f.mins_since_device_change", [])
         if "password reset" in full_low or "reset their password" in full_low or "password was reset" in full_low:
             return ("f.mins_since_reset", [])
-        if "failed" in full_low and ("login" in full_low or "log in" in full_low):
-            return ("f.mins_since_fail", [r"\bwhose\s+(?:event\.)?success\s+equals\s+false\b"])
-        if ("login" in full_low or "log in" in full_low or "logged in" in full_low) and (
-            "success" in full_low or "succeed" in full_low or "worked" in full_low or "logged in" in full_low or "true" in full_low
+        if ("failed" in full_low or "fail" in full_low or "unsuccessful" in full_low or "did not work" in full_low or "equals false" in full_low) and (
+            "login" in full_low or "log in" in full_low
         ):
+            return ("f.mins_since_fail", [r"\bwhose\s+(?:event\.)?success\s+equals\s+false\b"])
+        if "login" in full_low or "log in" in full_low or "logged in" in full_low:
             return ("f.mins_since_login", [r"\bwhose\s+(?:event\.)?success\s+equals\s+true\b"])
         if "outgoing" in full_low or (
             "transfer" in full_low and "cash-out" in full_low and "card payment" in full_low and "bill payment" in full_low
@@ -1357,11 +1364,13 @@ def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
 
         # 3d. Count features
         # Failed logins
-        if ("failed" in full_low or "fail" in full_low or "unsuccessful" in full_low or "equals false" in full_low) and (
+        if ("failed" in full_low or "fail" in full_low or "unsuccessful" in full_low or "did not work" in full_low or "equals false" in full_low) and (
             "login" in full_low or "log in" in full_low
         ):
             strip_pats = [r"\bwhose\s+(?:event\.)?success\s+equals\s+false\b"]
-            if "device" in full_low and "customer" not in full_low:
+            if re.search(r"\b(?:same\s+device|this\s+device|the\s+device|customer's\s+device)\b", full_low) or (
+                "device" in full_low and "customer" not in full_low
+            ):
                 return ("f.dev_fail_30m" if w == 30 else "__unknown__", strip_pats)
             if w == 25:
                 return ("f.failed_25m", strip_pats)
@@ -1374,7 +1383,8 @@ def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
             "10000" in full_low
         ) and ("transfer" in full_low or "cash-out" in full_low or "cashout" in full_low):
             strip_pats = [
-                r"\bwhose\s+(?:event\.)?amount\s+is\s+(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)\b",
+                r"\(\s*(?:(?:the\s+|event\.)?amount\s+is\s+)?(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)(?:\s+taka)?\s*\)",
+                r"\b(?:whose|where)\s+(?:the\s+|event\.)?amount\s+is\s+(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)\b",
                 r"\bof\s+(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)(?:\s+taka)?\b",
                 r"\bwith\s+(?:an?\s+)?amount\s+(?:of\s+)?(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)\b",
             ]
@@ -1394,7 +1404,8 @@ def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
         if "card" in full_low:
             if re.search(r"\b(?:at\s+most\s+100|100(?:\s+taka)?\s+or\s+less|no\s+more\s+than\s+100)\b", full_low):
                 strip_pats = [
-                    r"\bwhose\s+(?:event\.)?amount\s+is\s+(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less)\b",
+                    r"\(\s*(?:(?:the\s+|event\.)?amount\s+is\s+)?(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less)(?:\s+taka)?\s*\)",
+                    r"\b(?:whose|where)\s+(?:the\s+|event\.)?amount\s+is\s+(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less)\b",
                     r"\bof\s+(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less)(?:\s+taka)?\b",
                     r"\bwith\s+(?:an?\s+)?amount\s+(?:of\s+)?(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less)\b",
                 ]
@@ -1492,9 +1503,25 @@ def _identify_builtin_or_event_fact(leaf_low: str, has_str_or_vlist: bool) -> Op
 
     # --- Event fields ---
     # Customer fields
-    if "account_age" in leaf_low or "account age" in leaf_low or "account was opened" in leaf_low or "account has been open" in leaf_low or "days old" in leaf_low:
+    if (
+        "account_age" in leaf_low
+        or "account age" in leaf_low
+        or "account's age" in leaf_low
+        or "account was opened" in leaf_low
+        or "account has been open" in leaf_low
+        or "days old" in leaf_low
+        or re.search(r"\bopened\b.*\bdays?\b", leaf_low)
+    ):
         return "event.customer.account_age_days"
-    if "last_active" in leaf_low or "last active" in leaf_low or "last activity" in leaf_low or "inactive for" in leaf_low or "dormant for" in leaf_low:
+    if (
+        "last_active" in leaf_low
+        or "last active" in leaf_low
+        or "last activity" in leaf_low
+        or "inactive for" in leaf_low
+        or "inactivity" in leaf_low
+        or "no activity for" in leaf_low
+        or "dormant for" in leaf_low
+    ):
         return "event.customer.last_active_days"
     if "avg_monthly_out" in leaf_low or "average monthly outgoing" in leaf_low or "monthly average outgoing" in leaf_low or "average monthly spend" in leaf_low:
         return "event.customer.avg_monthly_out"
@@ -1526,7 +1553,7 @@ def _identify_builtin_or_event_fact(leaf_low: str, has_str_or_vlist: bool) -> Op
         return "event.entry_mode"
 
     # Biller category
-    if "biller" in leaf_low or "kind of bill" in leaf_low or "bill category" in leaf_low or "type of bill" in leaf_low:
+    if "biller" in leaf_low or "kind of bill" in leaf_low or "bill category" in leaf_low or "type of bill" in leaf_low or re.search(r"\bthe\s+bill\s+is\b", leaf_low):
         return "event.biller_category"
 
     # Source country / salary source
@@ -1534,7 +1561,7 @@ def _identify_builtin_or_event_fact(leaf_low: str, has_str_or_vlist: bool) -> Op
         return "event.source_country"
     if "source_country" in leaf_low or "source country" in leaf_low:
         return "event.source_country"
-    if "salary" in leaf_low and ("who paid" in leaf_low or "source" in leaf_low or "payer" in leaf_low or "employer" in leaf_low):
+    if "salary" in leaf_low and ("who paid" in leaf_low or "paid the salary" in leaf_low or "source" in leaf_low or "payer" in leaf_low or "employer" in leaf_low):
         return "event.source"
 
     # Beneficiary fields (BENEFICIARY_ADD)
@@ -1578,7 +1605,7 @@ def _identify_builtin_or_event_fact(leaf_low: str, has_str_or_vlist: bool) -> Op
 
     # Rail
     if "rail" in leaf_low or re.search(
-        r"\b(?:sent\s+(?:by|via|over)\s+(?:npsb|beftn|rtgs|internal)|(?:npsb|beftn|rtgs)\s+transfer|"
+        r"\b(?:(?:sent|made|paid|done|over|via|by|using)\s+(?:by\s+|via\s+|over\s+)?(?:npsb|beftn|rtgs|internal)|(?:npsb|beftn|rtgs)\s+transfer|"
         r"internal\s+transfer|sent\s+internally|is\s+(?:npsb|beftn|rtgs|internal))\b",
         leaf_low,
     ):
@@ -1597,7 +1624,7 @@ def _identify_builtin_or_event_fact(leaf_low: str, has_str_or_vlist: bool) -> Op
         return "event.device_id"
 
     # Geo / location
-    if re.search(r"\b(?:city|district|location|where\s+this\s+event\s+was\s+made|made\s+(?:in|from|at)|geo)\b", leaf_low):
+    if re.search(r"\b(?:city|district|location|place|where\s+this\s+event\s+was\s+made|made\s+(?:in|from|at)|geo)\b", leaf_low):
         return "event.geo"
 
     # Amount
@@ -1974,7 +2001,12 @@ def compile_ruleset(ruleset_dict: Dict[str, Any]) -> CompiledRuleset:
                 )
             )
             continue
-        cr = compile_rule(r)
+        try:
+            cr = compile_rule(r)
+        except CompilationError:
+            raise
+        except Exception as exc:
+            raise CompilationError(f"Unexpected error compiling rule {r.get('id')}: {exc}") from exc
         compiled_rules.append(cr)
         enabled_facts.update(cr.facts_read)
 

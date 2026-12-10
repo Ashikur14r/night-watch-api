@@ -195,12 +195,16 @@ async def health() -> JSONResponse:
     return JSONResponse(status_code=200, content={"status": "ok"})
 
 
+def _reject_json_constant(val: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {val}")
+
+
 @app.post("/decide")
 async def decide(request: Request) -> JSONResponse:
-    # 1. Raw JSON parsing (400 MALFORMED_JSON on bad JSON or non-object)
+    # 1. Raw JSON parsing (400 MALFORMED_JSON on bad JSON, NaN/Infinity, or non-object)
     raw_bytes = await request.body()
     try:
-        payload = json.loads(raw_bytes)
+        payload = json.loads(raw_bytes, parse_constant=_reject_json_constant)
     except Exception:
         return JSONResponse(status_code=400, content={"error": "MALFORMED_JSON"})
 

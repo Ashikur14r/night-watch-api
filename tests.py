@@ -1085,6 +1085,188 @@ async def test_deep_hardening() -> None:
     print("[PASS] Test 9: Deep hardening & adversarial phrasing regression tests")
 
 
+# ---------------------------------------------------------------------------
+# Test 10: Extreme Stress (Multi-Gap OOO, Midnight Dhaka, Exact [t-W,t], NaN, 10x15 Concurrency)
+# ---------------------------------------------------------------------------
+
+async def test_extreme_stress_and_edge_cases() -> None:
+    # 10a. Complex nested compiler regressions found by 2000-case fuzzer
+    nested_cases = [
+        (
+            "If both both it is not the case that the amount is 50000 or more and the rail is RTGS and the customer is elderly, decline it as mule activity, and don't check any further rules.",
+            {
+                "all": [
+                    {
+                        "all": [
+                            {"not": {"fact": "event.amount", "op": "gte", "value": 50000}},
+                            {"fact": "event.rail", "op": "eq", "value": "RTGS"},
+                        ]
+                    },
+                    {"fact": "event.customer.segment", "op": "eq", "value": "ELDERLY"},
+                ]
+            },
+        ),
+        (
+            "If all of these: the rail is NPSB, both the amount is 1000 or more and the customer is elderly, and the payee is new, hold it for the analysts as an account takeover, and keep checking the rest.",
+            {
+                "all": [
+                    {"fact": "event.rail", "op": "eq", "value": "NPSB"},
+                    {
+                        "all": [
+                            {"fact": "event.amount", "op": "gte", "value": 1000},
+                            {"fact": "event.customer.segment", "op": "eq", "value": "ELDERLY"},
+                        ]
+                    },
+                    {"fact": "counterparty.is_new", "op": "eq", "value": True},
+                ]
+            },
+        ),
+        (
+            "If the number of earlier card payments of the same card (100 Taka or less) in the 10 minutes before this event is 3 or more, decline it as card testing, and don't check any further rules.",
+            {"fact": "f.small_card_10m", "op": "gte", "value": 3},
+        ),
+        (
+            "If both any one of these: the rail is RTGS, or the rail is BEFTN and the minutes since the customer's latest login is 10 or less, hold it as an account takeover, and keep checking the rest.",
+            {
+                "all": [
+                    {
+                        "any": [
+                            {"fact": "event.rail", "op": "eq", "value": "RTGS"},
+                            {"fact": "event.rail", "op": "eq", "value": "BEFTN"},
+                        ]
+                    },
+                    {"fact": "f.mins_since_login", "op": "lte", "value": 10},
+                ]
+            },
+        ),
+    ]
+    for idx, (txt, exp_when) in enumerate(nested_cases):
+        cr = compile_rule({"id": f"NEST-{idx}", "priority": 1, "enabled": True, "text": txt})
+        assert cr.when == exp_when, f"Nested case {idx}: got {cr.when} != {exp_when}"
+
+    reset_sessions()
+    async with await make_client() as client:
+        # 10b. RFC 8259 NaN / Infinity rejected as 400 MALFORMED_JSON
+        r_nan = await client.post("/decide", content=b'{"amount": NaN}', headers={"content-type": "application/json"})
+        assert r_nan.status_code == 400 and r_nan.json() == {"error": "MALFORMED_JSON"}
+        r_inf = await client.post("/decide", content=b'{"amount": Infinity}', headers={"content-type": "application/json"})
+        assert r_inf.status_code == 400 and r_inf.json() == {"error": "MALFORMED_JSON"}
+
+        # 10c. Midnight Dhaka rollover (23:59:59 -> 00:00:01) & exact [t-W, t] window inclusivity
+        rules_mid = [
+            {
+                "id": "R-MID",
+                "priority": 10,
+                "enabled": True,
+                "text": (
+                    "If all of these: "
+                    "the Dhaka hour is 0 or more, "
+                    "how many days ago, counted on a calendar in Dhaka, the customer first paid this payee is 0 or more, "
+                    "and the number of earlier outgoing payments (transfers, MFS cash-outs, card payments or bill payments) of the same account in the 10 minutes before this event is 0 or more, "
+                    "then hold it for the analysts as mule activity, and keep checking the rest."
+                ),
+            }
+        ]
+        r = await client.post("/decide", json=make_start(
+            "S-MID", [{"account_id": "A-1", "customer_id": "C-1", "balance": 50000}], rules_mid, hold_capacity=1
+        ))
+        assert r.status_code == 200
+
+        # seq 2 at 23:59:59+06:00 -> hour 23, first_seen_days=9, HOLD (uses hour 23 capacity 1/1)
+        r2 = await client.post("/decide", json=make_transfer(
+            "S-MID", 2, "2026-12-10T23:59:59+06:00", amount=1000, first_seen="2026-12-01"
+        ))
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert b2["decision"] == "HOLD"
+        assert b2["facts"]["txn.hour"] == 23
+        assert b2["facts"]["counterparty.first_seen_days"] == 9
+        assert b2["facts"]["f.out_count_10m"] == 0
+
+        # seq 3 at 00:09:59+06:00 (EXACTLY 600s after 23:59:59!) -> new Dhaka day & hour 0, fresh capacity HOLD,
+        # first_seen_days=10, and seq 2 IS included in [t-600, t] (f.out_count_10m == 1)!
+        r3 = await client.post("/decide", json=make_transfer(
+            "S-MID", 3, "2026-12-11T00:09:59+06:00", amount=1000, first_seen="2026-12-01"
+        ))
+        assert r3.status_code == 200
+        b3 = r3.json()
+        assert b3["decision"] == "HOLD"  # fresh hour 00 capacity!
+        assert b3["facts"]["txn.hour"] == 0
+        assert b3["facts"]["counterparty.first_seen_days"] == 10
+        assert b3["facts"]["f.out_count_10m"] == 1  # exact boundary inclusive!
+
+        # seq 4 at 00:10:00+06:00 (601s after seq 2, 1s after seq 3) -> seq 2 excluded, only seq 3 in window!
+        r4 = await client.post("/decide", json=make_transfer(
+            "S-MID", 4, "2026-12-11T00:10:00+06:00", amount=1000, first_seen="2026-12-01"
+        ))
+        assert r4.status_code == 200
+        b4 = r4.json()
+        assert b4["decision"] == "APPROVE" and b4["reason_codes"] == ["HOLD_CAPACITY_EXCEEDED"]
+        assert b4["facts"]["f.out_count_10m"] == 1  # seq 2 fell out at 601s, seq 3 still in!
+
+        # 10d. Multi-gap OOO (drop seq 2 and seq 4) + duplicate & mismatch on buffered seq 3
+        r = await client.post("/decide", json=make_start(
+            "S-MGAP", [{"account_id": "A-1", "customer_id": "C-1", "balance": 20000}], [], gap_timeout_ms=150
+        ))
+        assert r.status_code == 200
+        ev3 = make_transfer("S-MGAP", 3, "2026-12-10T22:02:00+06:00", amount=1000)
+        ev3_bad = copy.deepcopy(ev3)
+        ev3_bad["amount"] = 1001
+        ev5 = make_transfer("S-MGAP", 5, "2026-12-10T22:04:00+06:00", amount=2000)
+        ev6 = make_transfer("S-MGAP", 6, "2026-12-10T22:05:00+06:00", amount=3000)
+
+        async def send_after(ev, delay):
+            if delay:
+                await asyncio.sleep(delay)
+            return await client.post("/decide", json=ev)
+
+        r3a, r3b, r3m, r5, r6 = await asyncio.gather(
+            send_after(ev3, 0.0),
+            send_after(ev3, 0.02),
+            send_after(ev3_bad, 0.03),
+            send_after(ev5, 0.01),
+            send_after(ev6, 0.02),
+        )
+        assert r3m.status_code == 409 and r3m.json() == {"error": "PAYLOAD_MISMATCH"}
+        assert r3a.status_code == 200 and r3a.json() == r3b.json() and r3a.json()["balance_after"] == 19000
+        assert r5.status_code == 200 and r5.json()["balance_after"] == 17000
+        assert r6.status_code == 200 and r6.json()["balance_after"] == 14000
+
+        # Late seq 2 & seq 4 -> 409 STALE_SEQ
+        for stale_seq, ts in ((2, "2026-12-10T22:01:00+06:00"), (4, "2026-12-10T22:03:00+06:00")):
+            rs = await client.post("/decide", json=make_transfer("S-MGAP", stale_seq, ts, amount=500))
+            assert rs.status_code == 409 and rs.json() == {"error": "STALE_SEQ"}
+
+        # 10e. 10 simultaneous isolated sessions x 15 concurrent events each (150 concurrent requests)
+        async def run_session(idx: int) -> None:
+            sid = f"S-MULTI-{idx}"
+            open_bal = 5000 + idx * 1000
+            rs = await client.post("/decide", json=make_start(
+                sid, [{"account_id": "A-1", "customer_id": "C-1", "balance": open_bal}], []
+            ))
+            assert rs.status_code == 200
+            evs = [
+                make_transfer(sid, seq, f"2026-12-10T22:01:{seq:02d}+06:00", amount=1000)
+                for seq in range(2, 17)
+            ]
+            random.Random(idx).shuffle(evs)
+            resps = await asyncio.gather(*(client.post("/decide", json=e) for e in evs))
+            by_s = {e["seq"]: resp.json() for e, resp in zip(evs, resps)}
+            approved_limit = open_bal // 1000
+            for seq in range(2, 17):
+                if seq - 1 <= approved_limit:
+                    assert by_s[seq]["decision"] == "APPROVE"
+                    assert by_s[seq]["balance_after"] == open_bal - (seq - 1) * 1000
+                else:
+                    assert by_s[seq]["decision"] == "DECLINE"
+                    assert by_s[seq]["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+                    assert by_s[seq]["balance_after"] == 0
+
+        await asyncio.gather(*(run_session(i) for i in range(10)))
+
+    print("[PASS] Test 10: Extreme stress (nested ASTs, NaN JSON, Dhaka midnight, [t-W,t], multi-gap OOO, 10x15 isolation)")
+
+
 async def main() -> None:
     await test_night_0()
     await test_compiler_and_rule_engine()
@@ -1095,6 +1277,7 @@ async def main() -> None:
     await test_idempotency_validation_isolation()
     await test_all_48_features_and_adversarial()
     await test_deep_hardening()
+    await test_extreme_stress_and_edge_cases()
     print("\nALL TESTS PASSED SUCCESSFULLY!")
 
 
