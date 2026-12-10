@@ -42,6 +42,17 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 - **Start Command:** `uvicorn main:app --host 0.0.0.0 --port $PORT`
 - **Health Check Path:** `/health` (returns `200 {"status": "ok"}`)
 
+## Open-Source Libraries & Credits
+
+- **Python 3** — Core runtime and standard library (`asyncio`, `json`, `re`, `unicodedata`, `datetime`, `dataclasses`)
+- **FastAPI** — Web framework and ASGI routing (`https://fastapi.tiangolo.com/`)
+- **Starlette** — Underlying ASGI toolkit used by FastAPI (`https://www.starlette.io/`)
+- **Uvicorn** — Lightning-fast ASGI server (`https://www.uvicorn.org/`)
+- **Pydantic** — Data validation dependency bundled with FastAPI (`https://docs.pydantic.dev/`)
+- **Render** — Cloud hosting for the live HTTPS web service (`https://render.com/`)
+- **cron-job.org** — Scheduled `GET /health` keep-alive monitor (`https://cron-job.org/`)
+
 ## AI Tools Used
 
-- **Google Antigravity (Gemini)** — used for architecture design, deterministic rule compiler and engine implementation, and automated test generation.
+- **Google Antigravity (Gemini)** — Used for architecture design, deterministic rule compiler and engine implementation, edge-case hardening, and automated test generation.
+- **Google Gemini** — Used for initial problem specification analysis, stack planning, and deployment checklist preparation.
