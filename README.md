@@ -54,5 +54,5 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 
 ## AI Tools Used
 
-- **Google Antigravity (Gemini)** — Used for architecture design, deterministic rule compiler and engine implementation, edge-case hardening, and automated test generation.
-- **Google Gemini** — Used for initial problem specification analysis, stack planning, and deployment checklist preparation.
+- **Google Antigravity** (using **Google Gemini** and **Anthropic Claude** models) — Used during the build window for architecture design, deterministic rule compiler and engine implementation, specification auditing, edge-case hardening, and automated test generation.
+- **Runtime Note:** No external AI or LLM APIs are called at runtime; all rule compilation and evaluation run locally in deterministic Python.
