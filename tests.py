@@ -1382,6 +1382,69 @@ async def test_unlisted_noise_fields_ignored() -> None:
     print("[PASS] Test 12: §7.2 unlisted noise fields safely ignored in facts & features")
 
 
+# ---------------------------------------------------------------------------
+# Test 13: Unseen English Synonyms + Intentional-Unknown Negative Controls
+# ---------------------------------------------------------------------------
+
+async def test_synonyms_and_unknown_controls() -> None:
+    syn_cases = [
+        # Account holder + SIM replacement + brand-new recipient
+        (
+            "If the account holder had a SIM replacement 60 minutes ago or less, and it is a fund transfer to a brand-new payee, decline it as an account takeover, freeze the account, and don't check any further rules.",
+            {"all": [{"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60}, {"fact": "counterparty.is_new", "op": "eq", "value": True}]},
+        ),
+        # Sign-in + handset
+        (
+            "If the account holder had 3 or more failed sign-ins in the 45 minutes before this event, and used 2 or more separate handsets to sign in in the 60 minutes before this event, hold it for the analysts as an account takeover, and keep checking the rest.",
+            {"all": [{"fact": "f.failed_logins_45m", "op": "gte", "value": 3}, {"fact": "f.devices_60m", "op": "gte", "value": 2}]},
+        ),
+        # Card charges + peak + utility bills
+        (
+            "If the peak card charge on the same card in the 30 minutes before this event is 25000 Taka or more, or the account paid 3 or more utility bills in the 20 minutes before this event, hold it for the analysts as card testing, and keep checking the rest.",
+            {"any": [{"fact": "f.card_max_30m", "op": "gte", "value": 25000}, {"fact": "f.bills_20m", "op": "gte", "value": 3}]},
+        ),
+        # Remarks + known fraudster + hometown + idle
+        (
+            'If all of these: the remarks contains any of these, ignoring case: "urgent", the receiver is a known fraudster, the account holder was idle for 90 days or more, and the account holder\'s hometown is "Dhaka", then decline it as mule activity, and don\'t check any further rules.',
+            {
+                "all": [
+                    {"fact": "event.memo", "op": "contains_any", "value": ["urgent"]},
+                    {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True},
+                    {"fact": "event.customer.last_active_days", "op": "gte", "value": 90},
+                    {"fact": "event.customer.home_geo", "op": "eq", "value": "Dhaka"},
+                ]
+            },
+        ),
+        # Combined outgoing + switched device
+        (
+            "If the combined amount of outgoing payments (transfers, MFS cash-outs, card payments or bill payments) of the same account in the 60 minutes before this event is 50000 Taka or more, and the account holder switched device 15 minutes ago or less, hold it as a dormant reactivation, and keep checking the rest.",
+            {"all": [{"fact": "f.out_sum_60m", "op": "gte", "value": 50000}, {"fact": "f.mins_since_device_change", "op": "lte", "value": 15}]},
+        ),
+        # Negative controls: MUST remain __unknown__!
+        (
+            "If the customer's risk score is 80 or more, decline it as mule activity, and keep checking the rest.",
+            {"fact": "__unknown__", "op": "gte", "value": 80},
+        ),
+        (
+            "If the customer's credit score is less than 500, hold it as mule activity, and keep checking the rest.",
+            {"fact": "__unknown__", "op": "lt", "value": 500},
+        ),
+        (
+            "If the account has made 3 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 45 minutes before this event, hold it as mule activity, and keep checking the rest.",
+            {"fact": "__unknown__", "op": "gte", "value": 3},
+        ),
+        (
+            "If the customer has failed to sign in 4 or more times in the 120 minutes before this event, hold it as an account takeover, and keep checking the rest.",
+            {"fact": "__unknown__", "op": "gte", "value": 4},
+        ),
+    ]
+    for idx, (txt, exp_when) in enumerate(syn_cases):
+        cr = compile_rule({"id": f"SYN-{idx}", "priority": 1, "enabled": True, "text": txt})
+        assert cr.when == exp_when, f"Synonym case {idx}: got {cr.when} != {exp_when}"
+
+    print(f"[PASS] Test 13: {len(syn_cases)}/9 unseen-synonym & unknown-fact negative control tests")
+
+
 async def main() -> None:
     await test_night_0()
     await test_compiler_and_rule_engine()
@@ -1395,6 +1458,7 @@ async def main() -> None:
     await test_extreme_stress_and_edge_cases()
     await test_conversational_phrasings()
     await test_unlisted_noise_fields_ignored()
+    await test_synonyms_and_unknown_controls()
     print("\nALL TESTS PASSED SUCCESSFULLY!")
 
 

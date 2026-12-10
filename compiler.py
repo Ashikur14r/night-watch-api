@@ -1225,6 +1225,105 @@ def _detect_include_current(low: str) -> bool:
     )
 
 
+# ---------------------------------------------------------------------------
+# Layer 1: Canonical Synonym Normalizer & Layer 2: §2 Keyword Semantic Fallback
+# ---------------------------------------------------------------------------
+
+_SYNONYM_RULES: List[Tuple[re.Pattern, str]] = [
+    # Actors & entities
+    (re.compile(r"\b(?:account\s+holders?|card\s+holders?|cardholders?|clients?)\b"), "customer"),
+    (re.compile(r"\b(?:recipients?|receivers?|destination\s+accounts?)\b"), "payee"),
+    (re.compile(r"\b(?:handsets?|mobile\s+devices?|smartphones?)\b"), "device"),
+    # Event / action synonyms
+    (re.compile(r"\b(?:sign[\s-]?ins?|signed\s+in|log[\s-]?ons?|log[\s-]?ins?|logging\s+in|authentications?)\b"), "login"),
+    (re.compile(r"\b(?:sim\s+card\s+replacement|sim\s+replacement|replaced\s+(?:their|the|his|her)\s+sim(?:\s+card)?|changed\s+(?:their|the|his|her)\s+sim(?:\s+card)?|swapped\s+(?:their|the|his|her)\s+sim(?:\s+card)?)\b"), "sim swap"),
+    (re.compile(r"\b(?:switched\s+(?:their|the|his|her)?\s*device|changed\s+(?:their|the|his|her)?\s*phone|migrated\s+(?:to\s+a\s+new\s+)?device)\b"), "device change"),
+    (re.compile(r"\b(?:changed\s+(?:their|the|his|her)\s+password|password\s+change|reset\s+(?:their|the|his|her)\s+password)\b"), "password reset"),
+    (re.compile(r"\b(?:mobile\s+financial\s+services\s+cash-?outs?|mobile\s+money\s+cash-?outs?|cash\s+withdrawals?)\b"), "mfs cash-out"),
+    (re.compile(r"\b(?:card\s+charges?|card\s+purchases?|card\s+transactions?|debit\s+card\s+payments?|credit\s+card\s+payments?)\b"), "card payment"),
+    (re.compile(r"\b(?:utility\s+bills?|bill\s+pays?)\b"), "bill payment"),
+    (re.compile(r"\b(?:fund\s+transfers?|money\s+transfers?|wire\s+transfers?)\b"), "transfer"),
+    # Text / attribute synonyms
+    (re.compile(r"\b(?:remarks|narration|description|comment)\b"), "memo"),
+    (re.compile(r"\b(?:combined|cumulative|aggregate|altogether|in\s+total)\b"), "total"),
+    (re.compile(r"\b(?:separate|individual)\b"), "different"),
+    (re.compile(r"\b(?:peak)\b"), "largest"),
+    (re.compile(r"\b(?:idle|quiet|silent)\b"), "inactive"),
+    (re.compile(r"\b(?:hometown|home\s+town|usual\s+area|usual\s+place|registered\s+city)\b"), "home city"),
+    (re.compile(r"\b(?:never\s+sent\s+(?:money\s+)?to|never\s+transferred\s+to|first-?time\s+payee|unseen\s+payee|brand-?new\s+payee)\b"), "never paid before"),
+    (re.compile(r"\b(?:known\s+fraudster|confirmed\s+scammer|flagged\s+as\s+fraud|marked\s+as\s+fraud)\b"), "confirmed fraud"),
+]
+
+# Non-table concepts that MUST stay __unknown__ per Rule Language §1.6(5)
+_NON_TABLE_CONCEPTS_RE = re.compile(
+    r"\b(?:risk\s+score|credit\s+score|fraud\s+score|trust\s+score|score|ip\s+address|email|browser|"
+    r"channel|currency|fee|velocity|balance\s+after|latitude|longitude|distance)\b"
+)
+
+# Official §2 descriptions for non-windowed facts & event fields (semantic fallback)
+_FALLBACK_DOCS: Dict[str, Set[str]] = {
+    "account.balance": {"available", "balance", "spend", "remaining", "funds", "spendable"},
+    "txn.hour": {"hour", "clock", "dhaka", "time", "day"},
+    "txn.geo_is_home": {"home", "city", "district", "location", "matches", "away", "outside", "usual"},
+    "txn.amount_pct_of_monthly_avg": {"percent", "percentage", "monthly", "average", "outgoing", "ratio"},
+    "counterparty.is_new": {"new", "payee", "never", "paid", "before", "first", "transfer"},
+    "counterparty.first_seen_days": {"days", "ago", "calendar", "dhaka", "first", "paid", "payee"},
+    "counterparty.confirmed_fraud": {"confirmed", "fraud", "fraudster", "analysts", "payee"},
+    "counterparty.mins_since_beneficiary_add": {"minutes", "passed", "since", "added", "saved", "beneficiary", "payee"},
+    "event.customer.account_age_days": {"days", "account", "opened", "age", "old"},
+    "event.customer.last_active_days": {"days", "last", "active", "activity", "inactive", "dormant", "tonight"},
+    "event.customer.avg_monthly_out": {"average", "monthly", "outgoing", "amount", "spend"},
+    "event.customer.home_geo": {"customer", "usual", "home", "city", "district"},
+    "event.geo": {"city", "district", "location", "place", "made", "where"},
+    "event.rail": {"rail", "npsb", "beftn", "rtgs", "internal", "transfer"},
+    "event.memo": {"memo", "free", "text", "wrote", "message", "note"},
+    "event.merchant.category": {"merchant", "sells", "category"},
+    "event.merchant.country": {"merchant", "country"},
+    "event.biller_category": {"biller", "kind", "bill", "category"},
+    "event.entry_mode": {"entry", "mode", "card", "online", "point", "sale", "pos"},
+    "event.source_country": {"remittance", "came", "abroad", "source", "country"},
+    "event.source": {"salary", "paid", "employer", "source"},
+    "event.method": {"password", "reset", "method", "how"},
+}
+
+
+def _normalize_synonyms(low: str) -> str:
+    """Normalize natural English banking/fraud synonyms into canonical vocabulary (masked __str_k__ untouched)."""
+    res = low
+    for pat, repl in _SYNONYM_RULES:
+        res = pat.sub(repl, res)
+    return res
+
+
+def _semantic_fallback_match(norm_low: str) -> str:
+    """
+    Conservative token-overlap fallback against official §2 non-windowed keywords.
+    Returns '__unknown__' unless a single keyword clearly dominates and no non-table concept is present.
+    """
+    if _NON_TABLE_CONCEPTS_RE.search(norm_low):
+        return "__unknown__"
+    if _extract_window_minutes(norm_low) is not None:
+        return "__unknown__"
+    tokens = set(re.findall(r"[a-z]+", norm_low))
+    if not tokens:
+        return "__unknown__"
+    scored: List[Tuple[float, str]] = []
+    for kw, doc_tokens in _FALLBACK_DOCS.items():
+        overlap = len(tokens & doc_tokens)
+        if overlap < 2:
+            continue
+        score = overlap / len(doc_tokens)
+        scored.append((score, kw))
+    if not scored:
+        return "__unknown__"
+    scored.sort(reverse=True)
+    best_score, best_kw = scored[0]
+    second_score = scored[1][0] if len(scored) > 1 else 0.0
+    if best_score >= 0.5 and (best_score - second_score) >= 0.15:
+        return best_kw
+    return "__unknown__"
+
+
 def _identify_feature(full_low: str) -> Optional[Tuple[str, List[str]]]:
     """
     Identify a feature keyword `f.<name>` (or `__unknown__` if a feature mentions an unsupported window).
@@ -1779,13 +1878,16 @@ def _parse_leaf(leaf_masked: str, ctx: MaskContext) -> Dict[str, Any]:
 
     has_str_or_vlist = ("__STR_" in full_with_vlist) or ("__VLIST_" in leaf_masked)
 
-    # 1. Identify the fact/feature
-    feat_res = _identify_feature(full_low)
+    # 1. Identify the fact/feature using canonicalized synonyms + conservative semantic fallback
+    norm_low = _normalize_synonyms(full_low)
+    feat_res = _identify_feature(norm_low)
     extra_strips: List[str] = []
     if feat_res is not None:
         fact, extra_strips = feat_res
     else:
-        fact = _identify_builtin_or_event_fact(full_low, has_str_or_vlist) or "__unknown__"
+        fact = _identify_builtin_or_event_fact(norm_low, has_str_or_vlist) or "__unknown__"
+        if fact == "__unknown__":
+            fact = _semantic_fallback_match(norm_low)
 
     # Prepare comparison text (keep __PAR_k__ masked so parentheticals don't interfere,
     # strip embedded window & filter phrases from feature descriptions)
